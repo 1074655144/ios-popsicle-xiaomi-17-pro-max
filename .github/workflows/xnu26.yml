@@ -1,0 +1,81 @@
+name: xnu26-verify
+
+# Standalone verification: can the iOS 26 era XNU (xnu-12377.121.6,
+# macOS 26.5) be compiled from public Apple source on GitHub CI?
+# Uses blacktop/darwin-xnu-build at its current main so KDK 26.5 and the
+# matching xnu tag are fetched automatically. Does NOT touch xnu.yml
+# (the iOS 16 / xnu-8796 PANDORA kernel) or any device-specific data.
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_version:
+        description: macOS release whose XNU to build (26.5 = xnu-12377.121.6)
+        default: "26.5"
+      kernel_config:
+        description: RELEASE / DEVELOPMENT
+        default: DEVELOPMENT
+  # no push trigger: run by hand only
+
+concurrency:
+  group: xnu26-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+  MACOS_VERSION: ${{ inputs.macos_version || '26.5' }}
+  KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  MACHINE_CONFIG: VMAPPLE
+
+jobs:
+  build:
+    # xnu-12377 needs the macOS 26 SDK/KDK -> Xcode 26 on the latest image.
+    # blacktop's own CI builds 26.5 with macos-latest + Xcode_26.1.app.
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch build script
+        run: |
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" main
+          git -C dxb checkout -q FETCH_HEAD
+          git -C dxb log -1 --oneline
+
+      - name: Deps + Xcode 26.1
+        run: |
+          brew install jq gum bash cmake ninja
+          brew tap blacktop/tap || true
+          brew trust blacktop/tap 2>/dev/null || true
+          brew install blacktop/tap/ipsw || true
+          XC=/Applications/Xcode_26.1.app
+          if [ ! -d "$XC" ]; then XC=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); fi
+          echo "Using Xcode: $XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          sw_vers
+
+      - name: Build XNU 12377 (VMAPPLE)
+        working-directory: dxb
+        run: |
+          MACOS_VERSION="$MACOS_VERSION" \
+          KERNEL_CONFIG="$KERNEL_CONFIG" \
+          MACHINE_CONFIG="$MACHINE_CONFIG" \
+          bash -x build.sh
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          ls -lah out
+          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu26-kernel
+          path: out/
+          if-no-files-found: warn
