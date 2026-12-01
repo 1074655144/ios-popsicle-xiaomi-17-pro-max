@@ -17,6 +17,8 @@ out-root/
 # Local test payloads
 shim/loader/tctest/
 *.bin
+# iOS 26 upstream kernel fetch output (large binary, keep local)
+/xnu26-out/
 # macOS pipeline outputs (Apple code, phone data)
 mac/out/
 mac/extents/
