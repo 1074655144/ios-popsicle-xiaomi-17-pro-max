@@ -29,9 +29,10 @@ env:
 
 jobs:
   build:
-    # xnu-12377 needs the macOS 26 SDK/KDK -> Xcode 26 on the latest image.
-    # blacktop's own CI builds 26.5 with macos-latest + Xcode_26.1.app.
-    runs-on: macos-latest
+    # xnu-12377 needs the macOS 26 SDK/KDK -> Xcode 26. The macOS 15 Arm64
+    # image ships Xcode 26.1.1 (aliased as Xcode_26.1.app) and, unlike
+    # macos-latest/macos-26-arm64, gets a runner in this account promptly.
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
