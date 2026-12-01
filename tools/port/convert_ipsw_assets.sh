@@ -28,27 +28,41 @@ mkdir -p "$OUT"
 echo "== ipsw: $($IPSW version 2>&1 | head -1)"
 echo "== source: $IPSW_DIR"
 
-# A Windows ipsw.exe called from WSL cannot parse POSIX paths (/opt/... becomes \opt\...).
-# Convert every path we hand to it via wslpath -w when IPSW_BIN is a Windows exe.
+# A Windows ipsw.exe called from WSL/Git Bash cannot parse POSIX paths
+# (/opt/... becomes \opt\...). Convert every path we hand to it when IPSW_BIN is
+# a Windows exe: wslpath under WSL, cygpath under Git Bash, else pass through.
 to_ipsw_path() {
 	case "$IPSW" in
-		*.exe) wslpath -w "$1" ;;
+		*.exe)
+			if command -v wslpath >/dev/null 2>&1; then
+				wslpath -w "$1"
+			elif command -v cygpath >/dev/null 2>&1; then
+				cygpath -w "$1"
+			else
+				printf '%s' "$1"
+			fi
+			;;
 		*)     printf '%s' "$1" ;;
 	esac
 }
 
-# --- 1. DeviceTree.d22ap.im4p -> d22ap.adt ---
+# --- 1. DeviceTree.<soc>.im4p -> d22ap.adt ---
+# iOS 16 uses DeviceTree.d22ap.im4p; iOS 26 uses DeviceTree.v57ap.im4p.
+# Prefer the classic name, else pick the single all_flash DeviceTree im4p.
 DT="$IPSW_DIR/Firmware/all_flash/DeviceTree.d22ap.im4p"
-if [ ! -f "$DT" ]; then echo "ERROR: missing $DT" >&2; exit 1; fi
-echo "== extracting DeviceTree -> d22ap.adt"
+if [ ! -f "$DT" ]; then
+	DT=$(ls "$IPSW_DIR"/Firmware/all_flash/DeviceTree.*.im4p 2>/dev/null | head -1)
+fi
+if [ ! -f "$DT" ]; then echo "ERROR: missing DeviceTree im4p in $IPSW_DIR" >&2; exit 1; fi
+echo "== extracting DeviceTree ($(basename "$DT")) -> d22ap.adt"
 "$IPSW" img4 im4p extract "$(to_ipsw_path "$DT")" --output "$(to_ipsw_path "$OUT/d22ap.adt")"
 
 # --- 2. kernelcache.release.* -> kernelcache.thin.macho ---
-# The IM4P payload (bvx2) decompresses to a fat Mach-O containing the arm64e slice.
-# `img4 im4p extract` handles this directly and avoids re-reading the 5.8 GB IPSW.
+# The IM4P payload (iOS 16: bvx2; iOS 26: LZFSE) decompresses to a Mach-O.
+# `img4 im4p extract` handles both directly and avoids re-reading the multi-GB IPSW.
 KC=$(ls "$IPSW_DIR"/kernelcache.release.* 2>/dev/null | head -1)
 if [ ! -f "$KC" ]; then echo "ERROR: missing kernelcache in $IPSW_DIR" >&2; exit 1; fi
-echo "== extracting kernelcache -> kernelcache.thin.macho"
+echo "== extracting kernelcache ($(basename "$KC")) -> kernelcache.thin.macho"
 "$IPSW" img4 im4p extract "$(to_ipsw_path "$KC")" --output "$(to_ipsw_path "$OUT/kernelcache.thin.macho")"
 
 echo "== results =="
