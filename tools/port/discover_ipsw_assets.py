@@ -108,12 +108,16 @@ def discover(src):
         if in_zip(name, full) and name not in tcs:
             tcs.append(name)
 
-    # Cryptex/OS dmg names: OS + SystemOS + AppOS Info.Path (e.g. 087-86698-044.dmg).
+    # Cryptex/OS dmg names: OS + SystemOS + AppOS Info.Path.
+    # iOS 16: 087-86698-044.dmg  (plain dmg)
+    # iOS 26: 094-96558-090.dmg.aea (AEA-encrypted dmg) for OS/SystemOS, with AppOS
+    # still a plain .dmg. Accept both suffixes so no volume is silently dropped.
     dmgs = []
     for key in ["OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"]:
         entry = manifest.get(key)
         full = (entry.get("Info") or {}).get("Path", "") if isinstance(entry, dict) else ""
-        if not full.lower().endswith(".dmg"):
+        low = full.lower()
+        if not (low.endswith(".dmg") or low.endswith(".dmg.aea")):
             continue
         name = os.path.basename(full)
         if in_zip(name, full) and name not in dmgs:
