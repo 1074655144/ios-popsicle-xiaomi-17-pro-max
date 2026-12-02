@@ -88,10 +88,12 @@ WSL 内实测结果（2026-12-02）：
 | `llvm`（llvm-strip/nm/objdump）、`ninja-build` | ❌ 缺，apt 可装 |
 | `~/theos`（cctools ld） | ❌ 缺 |
 | `~/theos/sdks/iPhoneOS16.5.sdk` | ❌ 缺（SDK 资产 17 MB，可直链下载）|
+| WSL `sudo` | ⚠️ **需要密码**，非交互装 apt 包会卡住 —— 需用户执行或配置免密 |
 | Apple xnu tag `xnu-12377.121.6` | ✅ 存在（sha 9b6e7590），源码仓库 173 MB |
 | macOS 13.3 SDK（DriverKit headers） | ✅ 直链可达 |
 
-结论：**编译可行，但需先补齐 THEOS + SDK + apt 包**。这些是小文件/直链，可下；
+结论：**编译可行，但需先补齐 THEOS + SDK + apt 包**。apt 安装因 sudo 需密码无法自动化，
+需用户手动执行一次。这些是小文件/直链，可下；
 真正的耗时项是 xnu 源码 173 MB 走 GitHub 慢速通道（实测 git clone 10 分钟仅 11 MB）。
 需就"下载策略"做决策（见第 8 节）。
 
