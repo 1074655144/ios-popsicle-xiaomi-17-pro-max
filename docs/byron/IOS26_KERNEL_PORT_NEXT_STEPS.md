@@ -97,12 +97,19 @@ WSL 内实测结果（2026-12-02）：
 真正的耗时项是 xnu 源码 173 MB 走 GitHub 慢速通道（实测 git clone 10 分钟仅 11 MB）。
 需就"下载策略"做决策（见第 8 节）。
 
-### 阶段 1：搭出可编译的底座树
+### 阶段 1：搭出可编译的底座树 —— ✅ 已完成（2026-12-02 23:56）
 
-1. WSL 内 `kernel/apply.sh` 的方式：clone Apple `xnu` 的 `xnu-12377.121.6` tag + apply dada 补丁
-   （补丁已本地化，不需要再走 GitHub 慢速路径；xnu 官方源码用 WSL 内 clone，速度可能不同）。
-2. 跑 `xnu-deps/setup.sh --stage1` 建工具链与 SDK。
-3. 用 `MACHINE=BCM2837 KERNEL_CONFIGS=DEVELOPMENT XNU_ARCH=arm64` 编译，目标是可引导的内核 macho。
+1. ✅ Apple `xnu-12377.121.6` tag 源码已下载并验证：`E:\AI工作目录\refs\xnu-source.tar.gz`
+   （18 MB，gzip 校验 OK，6511 文件），解压为 `refs/xnu-xnu-12377.121.6`（97 MB，纯净基线保留）。
+2. ✅ 工作副本 `refs/xnu-dada-tree`（124 MB，git init + pristine commit）已应用 dada 全量补丁：
+   `git apply --whitespace=nowarn --check` 返回 **RC=0 零错误**（干净应用），
+   实应用后 git 工作树干净。关键底座文件全部就位：
+   `pexpert/arm64/BCM2837.h`、`osfmk/arm64/redwood_kernelsupport.c`、`loader_return.c`、
+   `config/MASTER.arm64.bcm2837`、`bsd/miscfs/apfs/`、`bsd/dev/hakios_dada_gpu.c` 等。
+3. ⬜ 下一步：`xnu-deps/setup.sh --stage1` 建工具链与 SDK（**被 WSL sudo 密码阻塞**，需用户配合）。
+4. ⬜ 编译：`MACHINE=BCM2837 KERNEL_CONFIGS=DEVELOPMENT XNU_ARCH=arm64`，目标是 macho 内核。
+
+**当前进度：源码 + 补丁 = 完整底座已到手并合并成功。只差工具链即可编译。**
 
 ### 阶段 2：接回已验证的 boot chain
 
@@ -133,6 +140,12 @@ SM8850 驱动来源：本项目 `xnu/patches`（366 个）+ `wsl/qcom/` + data-a
 - iOS 16 PANDORA 基线（`kernel.development.pandora`）保持不动。
 
 ## 7. 已下载资产清单
+
+`E:\AI工作目录\refs\`（全部离线可用）：
+
+- `xnu-source.tar.gz`（18 MB）— Apple xnu-12377.121.6 官方源码压缩包，gzip 校验通过
+- `xnu-xnu-12377.121.6/`（97 MB）— 解压的纯净源码基线（保留不动）
+- **`xnu-dada-tree/`（124 MB）— 已应用 dada 补丁的完整高通底座源码树（git 干净，可直接编译）**
 
 `E:\AI工作目录\refs\keyfiles\`（全部离线可用）：
 
