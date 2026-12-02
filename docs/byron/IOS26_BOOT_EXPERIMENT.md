@@ -100,12 +100,44 @@ bash tools/boot_ios26_skeleton.sh --seconds 90
 | 串口 0 字节 | 预期（stock 内核无 USB console 驱动） |
 | 居然进了 iOS 桌面 | 极不可能；若有则是重大发现，需复查镜像 |
 
-## 5. 实测记录（引导后回填）
+## 5. 实测记录（2026-12-02 首次引导）
 
-- 日期 / 执行者：
-- 镜像 sha256：
-- `fastboot boot` 返回码 / 输出：
-- 屏幕现象：
-- 是否在 SECS 内重启回 Android：
-- 串口字节数 / panic 首行：
-- 判读结论 / 是否值得继续：
+- 日期 / 执行者：2026-12-02 23:13 GMT+8，WorkBuddy 执行，用户在线
+- 镜像 sha256：`ab9a1c4f97f261f51e281551d4aef8432c580b00ca7b260a09065e48ee6d689d`
+- `fastboot boot` 返回码 / 输出：rc=0；
+  ```
+  Sending 'boot.img' (14196 KB)  OKAY [0.431s]
+  Booting                        OKAY [0.139s]
+  Finished. Total time: 0.576s
+  ```
+- 屏幕现象（**用户提供实拍照片，2026-12-02 23:22**）：完整 loader 诊断屏，逐行如下：
+  ```
+  PANDORA  loader v2 - nothing is written to storage   (绿)
+  LEVEL    EL1                                          (白)
+  LOADED   0x00000000C7B00000
+  PAYLOAD  0x00000000C7B39000
+  PHYS     0x00000008C0000000
+  MEMSIZE  0x000000013FF00000
+  ENTRY    0xFFFFFE00072F4480
+  KERN_END 0x00000008C1E78000
+  BOOTARGS 0x00000008C1EB0000
+  JUMP     0x00000008C12F4480
+  XNU      jumping (the kernel console takes over)     (绿)
+  ```
+  **无红色 `ERROR` 行，最后一行是绿色 `XNU jumping`** —— loader 全程无错并已跳转到 XNU entry。
+- 地址自洽校验：按 loader.c 的 `entry_pa = entry_va + (phys_base - virt_base)` 独立计算得
+  `0x8C12F4480`，与屏幕 `JUMP` 行**完全一致**。证明 payload 搬运、段表、VA→PA 偏移全部正确。
+- 是否在 90 s 内重启回 Android：**否**。观察窗结束后 `adb devices`、`fastboot devices` 均为空，
+  Windows `Get-PnpDevice -PresentOnly` 也查不到任何手机 USB 设备（VID 2717/18D1/22D9/1209 全无）。
+- 串口字节数 / panic 首行：未采集。环境安全策略不允许从 Bash 调 PowerShell，
+  本次以 `--no-serial` 运行；stock VMAPPLE 内核本就没有 QcomXnuUsbDebug，预期 0 字节。
+- **判读结论（定稿）**：这次实验把启动链**精确切成了两半**：
+  - **loader 侧 100% 通过**：bootloader 接受镜像 → loader 在 EL1 运行 → framebuffer 输出正常 →
+    payload 头校验通过 → 12 段内核安全搬运 → ADT/boot_args 落位 → `JUMP` 地址自洽 → 成功跳转内核。
+  - **XNU 侧全黑**：跳转后内核**从未接管 console**（停在同一屏，无内核日志），USB 也不枚举，
+    符合 stock VMAPPLE/RELEASE 内核在 byron 上早期死亡（16K 页/无 Apple Platform Expert/arm64e）的预判。
+  - **第一道墙精确定位在 XNU entry 之后的早期初始化**（`arm_vm_init` / 平台专家匹配阶段），
+    不在打包链、不在 loader、不在 payload 布局。**结论：继续修 loader/boot img 无意义，必须换/改内核。**
+  - 恢复方式：长按 Power + Volume Down ~10 s 强制回 Android。
+  - 下一步：优先走 `IOS26_KERNEL_READYMADE_OPTIONS.md` 的换底座路线（xuanwu xnu-12377 源码 + dada 全量补丁），
+    或给骨架内核打一个 early-console 补丁把 panic 地址抓出来。

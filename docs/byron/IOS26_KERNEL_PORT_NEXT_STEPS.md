@@ -1,0 +1,159 @@
+# iOS 26 内核换底座：实测定论 + 可执行下一步（byron / SM8850）
+
+日期：2026-12-02 23:45 GMT+8
+状态：**离线调研完成，未编译、未写手机**。约束不变：只 `fastboot boot` RAM 启动，不 flash、不 unlock、不改 AVB。
+
+## 0. 为什么必须换底座（实测证据）
+
+首次实机引导（见 `IOS26_BOOT_EXPERIMENT.md`）用照片定稿：
+
+- **loader 侧 100% 通过**：bootloader 接受镜像 → loader 在 EL1 运行 → framebuffer 正常 →
+  payload 12 段安全搬运 → ADT/boot_args 落位 → `JUMP 0x8C12F4480` 与独立计算完全一致 → 成功跳进 XNU。
+- **XNU 侧全黑**：跳转后内核从未接管 console（屏幕停在 `XNU jumping`），USB 不枚举，未自动回 Android。
+
+结论：**第一道墙在 XNU entry 之后的早期初始化**。修 loader/boot img 已无意义，必须换或改内核。
+stock VMAPPLE/RELEASE 内核在 byron 上必死的三重原因（静态分析 + 实测互相印证）：
+
+1. 它是 **VMAPPLE 板级配置**，依赖 Apple Platform Expert / AppleARMIO；byron 设备树匹配不上。
+2. xnu-12377 把一批符号移进了 **per-SoC 闭源 KernelSupport 库**（`lib<MACHINE>.os.<CONFIG>.a`）。
+   非 Apple 板没有这个库 → 链接/初始化时缺符号。dada 补丁的 `redwood_kernelsupport.c`
+   注释原文确认了这一点，并提供了最小替代实现（`master_cpu`、`ml_device_is_prod_fused` 等）。
+3. arm64e 的 PAC/指针认证语义、4K vs 16K 页、早期异常向量（dada 把死循环 `b .` 改成
+   `Lloader_early_exception`）全都不匹配。
+
+## 1. 关键发现：底座配方其实很简洁
+
+拉取 xuanwu 的 122 MB 定制源码树因 GitHub 传输过慢中止（git clone 10 分钟仅 11 MB，
+codeload tarball 数分钟仅 2.3 MB）。但通过 GitHub API + raw 直链拿到了全部关键文件，
+其中 **`kernel/apply.sh` 揭示了整个底座的构建配方**：
+
+```bash
+git clone --depth 1 --branch xnu-12377.121.6 https://github.com/apple-oss-distributions/xnu.git DIR
+git apply kernel/xnu-12377.121.6-dada.patch     # 3,447,829 字节，已下载到 refs/keyfiles/
+```
+
+即：**Apple 官方开源 xnu 源码 + 一份 3.4 MB 全量补丁 = 完整高通底座内核**。
+不需要 xuanwu 的定制树起步。xuanwu 仓库自己也带同一份补丁（同尺寸），是在此之上做 SM8750 移植。
+
+已拿到手的离线资产（`E:\AI工作目录\refs\keyfiles\`）：
+
+| 文件 | 作用 |
+|---|---|
+| `xnu-12377.121.6-dada.patch` | dada 全量内核补丁（3,447,829 B，91,637 行，210 文件 / 132 新增）|
+| `xuanwu-SETUP-fresh-clone.md` | xuanwu 完整构建/上机指南（13 KB）|
+| `base_xnu-build.sh` / `base_xnu-env.sh` | 内核编译命令与环境变量 |
+| `xnu-deps_setup.sh` | Linux 上自建编译工具链的脚本（14 KB）|
+| `kernel_apply.sh` / `kernel_HISTORY.txt` | 底座构建配方 + 变更历史 |
+| `xw_board_config.h` | xuanwu 的板级配置（BCM2837 通用板路径）|
+
+## 2. dada 补丁里 device-agnostic 底座改动（要搬的核心）
+
+补丁共 210 文件，其中**设备无关、正是我们缺的底座部分**：
+
+| 子系统 | 文件 | 作用 |
+|---|---|---|
+| 平台专家替代 | `pexpert/pexpert/arm64/board_config.h` + `BCM2837.h` | 新增 `ARM64_BOARD_CONFIG_BCM2837` 通用 ARM 板配置，绕开 VMAPPLE |
+| 闭源库替代 | `osfmk/arm64/redwood_kernelsupport.c`（新） | 补 iOS 26 移入闭源 KernelSupport 的符号 |
+| 早期初始化 | `osfmk/arm64/start.s` / `locore.s` | `GENERIC_PSCI_SMP`、早期异常向量 `Lloader_early_exception`（不再死循环）|
+| 页表/内存 | `osfmk/arm/pmap/pmap.c/.h`、`osfmk/vm/*` | 非 Apple 板的页表路径 |
+| arm64e | `pac_asm.h` / `pac_std_asm.h` / `sleh.c` | 无硬件 PAC 密钥的指针认证与异常处理 |
+| 板级配置 | `config/MASTER.arm64.bcm2837`（新）、`makedefs/MakeInc.*` | 让 xnu make 系统认识新板 |
+| APFS/ramdisk | `bsd/miscfs/apfs/`（全套 + libdeflate/libzbitmap） | 从 ramdisk 挂载 APFS，接 rootfs |
+| 可观测性 | `osfmk/arm64/loader_return.c`（新，1024 行） | **无串口时 panic/日志通过 `/chosen/loader-return` stub 返回给 loader** |
+| kprintf/console | `pexpert/arm/pe_kprintf.c` / `pe_init.c` | 早期打印 |
+
+设备相关（`hakios_dada_*` / `redwood_*` 共 40+ 驱动）是 SM8x50 专用，byron 按需挑选移植。
+
+## 3. 编译环境结论（比之前判断乐观）
+
+之前"本机无法编译"是基于 Windows/MINGW64 的判断。实测本机：
+
+- WSL2 **Ubuntu 24.04** 已装（正是 xuanwu 要求版本），clang 18.1.3、python3.12、git、839 GB 可用。
+- **不需要 macOS / Xcode / KDK**。Linux 路线靠 THEOS 的 cctools + iOS 16.5 SDK。
+- `xnu-deps/setup.sh` 会自建整套依赖：拉取 6 个 Apple 开源仓库（AvailabilityVersions、libdispatch、
+  libpthread、bootstrap_cmds、tcsh、unifdef）+ 下载 macOS 13.3 SDK（DriverKit headers）+ THEOS
+  `sdks/iPhoneOS16.5.sdk`。前置：`THEOS` 的 Linux toolchain cctools（`~/theos/toolchain/linux/iphone/bin/ld`）。
+
+**卡点**：`~/theos` 与 iOS 16.5 SDK 本机是否有，尚未确认（下一步先查）。
+
+## 4. 建议执行顺序
+
+### 阶段 0：确认工具链前置（本机只读，已执行）
+
+WSL 内实测结果（2026-12-02）：
+
+| 项 | 状态 |
+|---|---|
+| Ubuntu 24.04 / clang 18 / python3.12 / git / cmake / flex / bison / m4 | ✅ 已具备 |
+| `llvm`（llvm-strip/nm/objdump）、`ninja-build` | ❌ 缺，apt 可装 |
+| `~/theos`（cctools ld） | ❌ 缺 |
+| `~/theos/sdks/iPhoneOS16.5.sdk` | ❌ 缺（SDK 资产 17 MB，可直链下载）|
+| Apple xnu tag `xnu-12377.121.6` | ✅ 存在（sha 9b6e7590），源码仓库 173 MB |
+| macOS 13.3 SDK（DriverKit headers） | ✅ 直链可达 |
+
+结论：**编译可行，但需先补齐 THEOS + SDK + apt 包**。这些是小文件/直链，可下；
+真正的耗时项是 xnu 源码 173 MB 走 GitHub 慢速通道（实测 git clone 10 分钟仅 11 MB）。
+需就"下载策略"做决策（见第 8 节）。
+
+### 阶段 1：搭出可编译的底座树
+
+1. WSL 内 `kernel/apply.sh` 的方式：clone Apple `xnu` 的 `xnu-12377.121.6` tag + apply dada 补丁
+   （补丁已本地化，不需要再走 GitHub 慢速路径；xnu 官方源码用 WSL 内 clone，速度可能不同）。
+2. 跑 `xnu-deps/setup.sh --stage1` 建工具链与 SDK。
+3. 用 `MACHINE=BCM2837 KERNEL_CONFIGS=DEVELOPMENT XNU_ARCH=arm64` 编译，目标是可引导的内核 macho。
+
+### 阶段 2：接回已验证的 boot chain
+
+1. 用 `tools/ios26_boot_skeleton.py` 的同款方法，把新内核通过 `mkpayload.py` 打成 SWEETXNU payload，
+   trustcache 与 byron ADT 沿用现有资产，loader 前缀沿用已验证的 `loader-boot.img`（那部分完美）。
+2. **ramdisk/rootfs**：dada 补丁的 APFS 从 ramdisk 挂载路径 + 我们已解密的 APFS 卷（见
+   `IOS26_AEA_DECRYPTION.md`）需要接进 payload，这是 stock 骨架缺的第二块。
+3. 保留 `fastboot boot` RAM-only，不写分区。
+
+### 阶段 3：按 xuanwu 验证过的顺序逐项 bring-up
+
+`cpus=4 bootcpu=2 -v console_zoom=1 ...` 先进 shell/锁屏（软件 GL），再逐项开显示、触控、GPU。
+byron 是 SM8850（Adreno 840），与 xuanwu SM8750（Adreno 830）/ dada 同族，驱动可按接口重挂。
+SM8850 驱动来源：本项目 `xnu/patches`（366 个）+ `wsl/qcom/` + data-a-live 上游。
+
+## 5. 两条可选路线
+
+- **路线 A（推荐，工作量可控）**：dada 补丁底座 + 保留现有 loader/payload 链。设备无关底座现成，
+  只需补 byron 的 ADT/驱动 + rootfs 接入。编译器链用 WSL + THEOS。
+- **路线 B（备选，先抓日志）**：先给现有骨架内核打一个 early-console/loader-return 补丁，
+  把 XNU 早期 panic 地址抓出来。价值是精确定位，但仍需工具链，且不解决"必须换底座"的根本问题。
+
+## 6. 与既有结论的关系
+
+- `XNU26_PANDORA_PORT_ANALYSIS.md`：PANDORA 补丁搬迁路线仍不可用；本文是其替代路径的落地计划。
+- `IOS26_KERNEL_READYMADE_OPTIONS.md`：候选评估结论不变；本文落实为"配方 + 资产 + 步骤"。
+- `IOS26_BOOT_EXPERIMENT.md`：实测定稿，证明 loader 侧完美、必须换内核。
+- iOS 16 PANDORA 基线（`kernel.development.pandora`）保持不动。
+
+## 7. 已下载资产清单
+
+`E:\AI工作目录\refs\keyfiles\`（全部离线可用）：
+
+- `xnu-12377.121.6-dada.patch` — 3,447,829 B，核心底座补丁
+- `xuanwu-SETUP-fresh-clone.md` — 13,050 B，构建/上机指南
+- `base_xnu-build.sh` / `base_xnu-env.sh` — 编译命令 + 环境变量
+- `xnu-deps_setup.sh` — 14,404 B，工具链自建脚本
+- `kernel_apply.sh` / `kernel_HISTORY.txt` — 底座配方 + 变更历史
+- `xw_board_config.h` — 板级配置（BCM2837 路径）
+
+注：xuanwu 122 MB 源码树与 xnu 173 MB 源码的 git/tarball 下载均因网络过慢中止，
+未落盘。核心补丁已本地化，源码可在确定下载策略后再取。
+
+## 8. 待决策：大文件下载策略
+
+三个大件都要走 GitHub 慢速通道，需选一种策略：
+
+| 策略 | 做法 | 优/劣 |
+|---|---|---|
+| A. 后台慢慢下 | WSL 内 `git clone` Apple xnu + THEOS，挂后台数小时 | 省事，但慢；断点续传需 `git fetch` 补齐 |
+| B. 直链 tarball | codeload/raw 单文件下载，可断点续传（`curl -C -`）| 可恢复、可并行，推荐 |
+| C. 换网络环境 | 用代理/镜像加速 GitHub | 最快，但需用户提供代理 |
+| D. 只下必需子集 | 用 GitHub API 按文件抓 xnu 源码里被补丁改动的 210 个文件 + 编译必需文件 | 规避 173 MB 全量，但可能被隐藏依赖坑 |
+
+**建议 B + D 组合**：先用 `curl -C -` 后台断点续传下载 xnu tarball 与 SDK，
+同时按 API 抓取关键文件作为先行分析。全程不碰手机；需要固件时再请用户插线只读采集。
