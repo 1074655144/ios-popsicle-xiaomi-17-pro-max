@@ -106,10 +106,46 @@ WSL 内实测结果（2026-12-02）：
    实应用后 git 工作树干净。关键底座文件全部就位：
    `pexpert/arm64/BCM2837.h`、`osfmk/arm64/redwood_kernelsupport.c`、`loader_return.c`、
    `config/MASTER.arm64.bcm2837`、`bsd/miscfs/apfs/`、`bsd/dev/hakios_dada_gpu.c` 等。
-3. ⬜ 下一步：`xnu-deps/setup.sh --stage1` 建工具链与 SDK（**被 WSL sudo 密码阻塞**，需用户配合）。
-4. ⬜ 编译：`MACHINE=BCM2837 KERNEL_CONFIGS=DEVELOPMENT XNU_ARCH=arm64`，目标是 macho 内核。
+3. ✅ 工具链已就位（2026-12-03 00:26，用户提供 sudo 密码后）：
+   - apt：`llvm18 / ninja / autoconf / automake / flex / bison / m4` 全装齐。
+   - THEOS cctools：`~/theos/toolchain/linux/iphone/bin/`（iOSToolchain-x86_64，ld64-609，
+     nm/otool/strip/lipo/libtool/codesign_allocate 全齐）。
+   - iOS16.5 SDK：`~/theos/sdks/iPhoneOS16.5.sdk`（233MB）。
+   - `xnu-deps/setup.sh --stage1` **RC=0**：mig/unifdef/tcsh 编译通过，xnu SDK 链接建立。
+   - 交叉编译冒烟：`xnu-clang -arch arm64 -c` 产出 **Mach-O 64-bit arm64 object**，链路打通。
+   - 两处 raw 下载坑已修：host/bin 脚本丢失可执行位（chmod +x）；
+     `xnu-clang` 写死 `clang-21` 而本机为 clang-18（sed 改为 `$drv-18`）。
+4. ✅ `xnu-deps/setup.sh --stage2` **RC=0**：导出内核头文件 + libfirehose/libpthread 编译完成。
+5. ⏳ 内核编译（2026-12-03 00:31，进行中）——**遇到系统性的 xnu-12377 API 漂移**。
 
-**当前进度：源码 + 补丁 = 完整底座已到手并合并成功。只差工具链即可编译。**
+#### 编译实测与已修问题（arm64 模式，5 轮迭代）
+
+| 轮次 | 错误 | 处理 |
+|---|---|---|
+| 1 | `redwood_goodix.c` 缺 `redwood_focaltech_fw.h`（dada 补丁引用了未随补丁分发的厂商固件头）| 建 stub（FW_LENGTH=0）+ probe 里 early-return 跳过 PRAM 下载，不写空数据到触控芯片 |
+| 2 | `__builtin_clzg/ctg` 需 clang19+，本机 clang18 | xnu-clang 包装器加 `-D` 宏映射到 `clzll/ctzll` |
+| 3 | `arm_init.c` PAC 系统寄存器缺 `.arch_extension pauth` | 3 处补 `.arch_extension pauth` |
+| 4 | `sleh.c` 同类 PAC 问题 | 2 处补 `.arch_extension pauth` |
+| 5 | 大量 C++ 错误（`OSObject_Methods` 未知等）+ `start.s` PAC | **根因：架构选错，应为 arm64e 而非 arm64** |
+
+#### 关键战略发现：xuanwu 的 rebase 修复不在公开补丁里
+
+读到 xuanwu 仓库的 `base/docs/ARM64E.md`（34KB）后确认：
+
+- 正确配置是 `XNU_ARCH=arm64e MACHINE=BCM2837 RC_DARWIN_KERNEL_VERSION=12377.121.6`
+  （`HAS_APPLE_PAC` 由 `__arm64e__` 决定，PAC 代码在 arm64e 下才自洽）。
+- arm64e 模式的 DriverKit/iig 需要 **`MacOSX26.1.sdk`** 的 Kernel.framework headers
+  （iig shim 找 `sdk26/MacOSX26.1.sdk/...`），而非 arm64 模式的 MacOSX13.3。
+- **xuanwu 团队自己编译 xnu-12377 时也遇到 424→122 个错误**，涉及 redwood 驱动 API 漂移
+  （xnu-8796 的 `kmem_alloc` 标志被 xnu-12377 改名）、AMFI/CoreEntitlements 框架头缺失、
+  CPU 性能计数器配置等。他们最终编译成功并在 QEMU 跑通 `hello` PID 1，但**这 122 个源码修复
+  在 xuanwu 的私有内核树里，不在公开的 dada 补丁中**。
+
+**当前进度**：工具链 100% 就绪，arm64e 编译链已切对；正在两条路并行——
+① 下载 MacOSX26.1.sdk（87MB，提供 arm64e DriverKit headers）走完整编译统计剩余错误规模；
+② 后台断点续传 xuanwu 完整仓库 tarball（122MB，含其 `xnu-src/xnu-12377.121.6` 完整 rebase 树），
+若拿到则可跳过自己修 122 个错误，直接用验证过的内核树换 byron 驱动。
+全程未碰手机。
 
 ### 阶段 2：接回已验证的 boot chain
 
