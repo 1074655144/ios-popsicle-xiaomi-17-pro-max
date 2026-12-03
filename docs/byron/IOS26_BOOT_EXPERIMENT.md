@@ -141,3 +141,44 @@ bash tools/boot_ios26_skeleton.sh --seconds 90
   - 恢复方式：长按 Power + Volume Down ~10 s 强制回 Android。
   - 下一步：优先走 `IOS26_KERNEL_READYMADE_OPTIONS.md` 的换底座路线（xuanwu xnu-12377 源码 + dada 全量补丁），
     或给骨架内核打一个 early-console 补丁把 panic 地址抓出来。
+
+## 6. 实测记录（2026-12-03 新内核 xnu-12377 + 重编 loader）
+
+- 内核：`mach.development.bcm2837`，arm64e，19,589,424 B，
+  sha256 `51a2d48dec9495f412f51df15f3e0c83e4a6a1391b8fd09e2bf55682349648fc`
+  （Apple xnu-12377.121.6 + dada 全量补丁，详见 `IOS26_KERNEL_PORT_NEXT_STEPS.md`）。
+- **关键修复：loader 必须重编。** 骨架里的 `loader-boot-ios26.img` 嵌的是旧编译产物
+  （`wsl-out/loader.o` 10,400 B，2026-11-22），它按旧内核 VA 布局
+  （`virt_base 0xfffffe0006000000`）做段检查；新内核 VA 是 `0xfffffff006000000`，
+  直接复用旧 loader 会报红字 `ERROR unsafe payload segment`（2026-12-03 13:13 实拍确认）。
+  用当前 `shim/loader/loader.c` 以 clang-18 重编得 `loader.o` 9,232 B，段检查按 payload
+  头里的 `virt_base` 动态计算 `pa_of_va_base`，新内核 11 段全部通过。
+- 镜像迭代：
+  - v1 `loader-boot-ios26-newkernel.img`（旧 loader 骨架 + 新 payload，sha256 `85569af5…`）：
+    **失败**，`unsafe payload segment`。
+  - v2 `loader-boot-ios26-newkernel-v2.img`（重编 loader + 新 payload，sha256 `d3382684…`）：
+    loader 通过，但 boot-args 无 `-v` → 画空 logo（本次 logo.bin 为空）→ 屏幕全黑，
+    无法判读 XNU 阶段（2026-12-03 13:19 实拍）。
+  - v3 `loader-boot-ios26-newkernel-v3verbose.img`（v2 + boot-args 末尾加 `-v`，
+    sha256 `e62d25e8…`）：**loader 全程通过**，完整诊断屏（2026-12-03 13:22 实拍）：
+    ```
+    LEVEL     EL1
+    LOADED    0x00000000C7800000
+    PAYLOAD   0x00000000C78B0000
+    PHYS      0x00000008C0000000
+    MEMSIZE   0x000000013FF00000
+    ENTRY     0xFFFFFFF0075434A8
+    KERN_END  0x00000008C2724000
+    BOOTARGS  0x00000008C272C000
+    JUMP      0x00000008C15434A8
+    XNU       jumping (the kernel console takes over)
+    ```
+    无红色 ERROR；`JUMP = ENTRY + (PHYS - virt_base) = 0x8C15434A8` 自洽。
+- **判读**：换内核 + 重编 loader 后，启动链仍在 `XNU jumping` 后停止输出，
+  XNU 未接管 console、USB 不枚举。与 stock 内核的现象表面相同，但底座已换成带
+  byron/dada 适配的 xnu-12377，说明第一道墙仍在 **XNU entry 后的早期初始化**，
+  且不是平台专家完全缺失那么简单。首版 bring-up 为排错暂摘除了 dada WiFi/BT 后端、
+  iokit 测试服务，并把 PAC/JOP 相关路径做了 no-op 兼容 —— 这些 stub 或 16K 页 /
+  boot-args / 寄存器交接仍可能是死因。
+- 下一步方向：给内核加 early-console/panic 输出（抓 XNU 早期死亡地址），
+  或逐项回查 PAC/JOP stub 与 boot-args；rootfs（AEA 卷）仍未接入，不预期进桌面。
