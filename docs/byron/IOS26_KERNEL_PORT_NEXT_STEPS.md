@@ -283,3 +283,32 @@ E:/AI工作目录/ios26-kit/host-tools/fastboot.exe boot \
 
 验证目标：屏幕是否越过旧的 `XNU jumping` 黑屏卡点，并收集新的 panic/console 输出。
 rootfs（AEA 卷）仍未接入，WiFi/BT 后端已暂时摘除，因此本轮不预期直接进入 iOS 桌面。
+
+## 10. XNU live-return 诊断通道（2026-12-03，实现完成待实机验证）
+
+**关键发现**：dada 的 `osfmk/arm64/loader_return.c` 内置了无串口诊断通道，
+正是为 RAM-boot loader 设计的，但我们之前没接：
+- 内核 `start.s` 里有 `loader_stub_slot`：`magic "XNULDRST"` + slot[1]=return stub PA
+  + slot[2]=checkpoint 号 + slot[3]=(phys-virt) 偏移。
+- 内核每个 `LOADER_CHECKPOINT n`（start.s 早期 1-11）和 `loader_checkpoint(n)`
+  （C 代码 30-64）都会写 `loader_live.crumb=n`；若 slot[2]==n，则关 MMU、
+  按约定 `x0=log PA, x1=log len, x2=reason(1=early exception/2=checkpoint/0=orderly),
+  x3=code` 跳回 slot[1]。panic/超时也会走 `loader_jump()` 回传 1.5 MB 日志 ring。
+- 我们没填 slot → slot[1]=0 → `loader_jump()` 直接 return → 日志全丢，这就是
+  `XNU jumping` 后完全无输出的根因。
+
+**实现**（源码副本 `E:\AI工作目录\ios26-kit\boot\loader-build\loader.c.live-return`
+与 `start.S.live-return`，原文件已备份 `.bak2`）：
+- `start.S`: 新增 `loader_return_stub`（存 x0-x3 到 live_arg0-3、恢复 VBAR/栈、
+  调用 `loader_live_report()`）。
+- `loader.c`: 新增 `arm_live_return()`（跳 XNU 前扫描已搬运段找 `"XNULDRST"`，
+  填 slot[1]=stub PA、slot[2]=stopat）和 `loader_live_report()`（显示 REASON/CODE/LOGPA/LOGLEN）。
+  boot-arg `stopat=N` 指定让内核停在第 N 个检查点。
+- payload 段扫描确认 `"XNULDRST"` 在 seg2 (TEXT)，偏移 `0x2707f0`，三个 slot 原为 0。
+
+**待实机验证**：镜像 `loader-boot-ios26-live6.img`（`-v stopat=6`，
+sha256 `4e543bdf…a087`）。手机进 fastboot 后 RAM boot：
+- 若屏幕出现 `LIVE XNULDRST slot armed` + `STOPAT 6` + 之后 `REASON checkpoint / CODE 6`，
+  说明通道打通，可用二分法把 stopat 逐步加大定位死亡点。
+- 若停在 `XNU jumping` 无返回，说明内核在 checkpoint 6 之前就死了（早期 start.s/PAC/MMU 阶段）。
+- 备选 checkpoint：11（进 arm_init 前）、30（进 arm_init）、50（首个 kprintf）、52（PE_create_console 前）。
