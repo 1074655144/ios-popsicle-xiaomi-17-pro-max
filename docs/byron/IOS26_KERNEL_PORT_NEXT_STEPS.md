@@ -128,24 +128,25 @@ WSL 内实测结果（2026-12-02）：
 | 4 | `sleh.c` 同类 PAC 问题 | 2 处补 `.arch_extension pauth` |
 | 5 | 大量 C++ 错误（`OSObject_Methods` 未知等）+ `start.s` PAC | **根因：架构选错，应为 arm64e 而非 arm64** |
 
-#### 关键战略发现：xuanwu 的 rebase 修复不在公开补丁里
+#### 关键澄清：dada 树已是完整 rebase（早前"122 修复在私有树"的判断作废）
 
-读到 xuanwu 仓库的 `base/docs/ARM64E.md`（34KB）后确认：
+通过 GitHub trees API 拿到 xuanwu 完整 tree（6224 blob / 85.9 MB），与本地 dada 树逐文件比对
+git blob SHA：**6221/6224 完全相同，仅 3 个文件不同**（`bsd/conf/files`、`hakios_dada_touch.c`、
+`redwood_adreno.c`，均为 xuanwu 机型的后续调试增强：WiFi 可选编译 / touch 帧日志 / GPU 探测参数，
+非编译必需）。
 
-- 正确配置是 `XNU_ARCH=arm64e MACHINE=BCM2837 RC_DARWIN_KERNEL_VERSION=12377.121.6`
-  （`HAS_APPLE_PAC` 由 `__arm64e__` 决定，PAC 代码在 arm64e 下才自洽）。
-- arm64e 模式的 DriverKit/iig 需要 **`MacOSX26.1.sdk`** 的 Kernel.framework headers
+结论：
+
+- `base/docs/ARM64E.md`（34 KB）里记录的 424→122 错误是 xuanwu rebase **过程中**的历史；
+  最终修复已全部进入 dada 补丁。我们的 `xnu-dada-tree` **就是编译验证过的完整基线**，无需另找内核树。
+- 正确配置由文档确认：`XNU_ARCH=arm64e MACHINE=BCM2837 RC_DARWIN_KERNEL_VERSION=12377.121.6`
+  （`HAS_APPLE_PAC` 由 `__arm64e__` 决定，PAC 代码仅在 arm64e 下自洽）。
+- arm64e 的 DriverKit/iig 需要 **`MacOSX26.1.sdk`** 的 Kernel.framework headers
   （iig shim 找 `sdk26/MacOSX26.1.sdk/...`），而非 arm64 模式的 MacOSX13.3。
-- **xuanwu 团队自己编译 xnu-12377 时也遇到 424→122 个错误**，涉及 redwood 驱动 API 漂移
-  （xnu-8796 的 `kmem_alloc` 标志被 xnu-12377 改名）、AMFI/CoreEntitlements 框架头缺失、
-  CPU 性能计数器配置等。他们最终编译成功并在 QEMU 跑通 `hello` PID 1，但**这 122 个源码修复
-  在 xuanwu 的私有内核树里，不在公开的 dada 补丁中**。
 
-**当前进度**：工具链 100% 就绪，arm64e 编译链已切对；正在两条路并行——
-① 下载 MacOSX26.1.sdk（87MB，提供 arm64e DriverKit headers）走完整编译统计剩余错误规模；
-② 后台断点续传 xuanwu 完整仓库 tarball（122MB，含其 `xnu-src/xnu-12377.121.6` 完整 rebase 树），
-若拿到则可跳过自己修 122 个错误，直接用验证过的内核树换 byron 驱动。
-全程未碰手机。
+**当前进度**：工具链 100% 就绪，源码树确认完整，arm64e 配置已切对。唯一待补：
+下载 MacOSX26.1.sdk（87 MB，提供 arm64e DriverKit headers），随后继续 arm64e 编译。
+已停止无用的 xuanwu tarball 下载。全程未碰手机。
 
 ### 阶段 2：接回已验证的 boot chain
 
@@ -208,3 +209,77 @@ SM8850 驱动来源：本项目 `xnu/patches`（366 个）+ `wsl/qcom/` + data-a
 
 **建议 B + D 组合**：先用 `curl -C -` 后台断点续传下载 xnu tarball 与 SDK，
 同时按 API 抓取关键文件作为先行分析。全程不碰手机；需要固件时再请用户插线只读采集。
+
+## 9. 实跑结果：arm64e 内核已成功编译（2026-12-03 13:07 GMT+8）
+
+编译命令：
+
+```bash
+XNU_ARCH=arm64e MACHINE=BCM2837 RC_DARWIN_KERNEL_VERSION=12377.121.6 \
+  /home/qq107/xnu-work/base/xnu-build.sh -j8
+```
+
+最终产物：
+
+| 项 | 值 |
+|---|---|
+| 内核 | `mach.development.bcm2837` |
+| 路径 | `~/xnu-work/base/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837` |
+| 格式 | Mach-O 64-bit arm64e executable |
+| 大小 | 19,589,424 B |
+| SHA256 | `51a2d48dec9495f412f51df15f3e0c83e4a6a1391b8fd09e2bf55682349648fc` |
+
+12 轮编译迭代的收敛过程：
+
+1. `__builtin_clzg/ctg`、PAC `.arch_extension pauth`、Apple `-fptrauth-*` 参数：由
+   `xnu-clang` 包装器 + 强制兼容头处理。
+2. `IOExtensiblePaniclog` 自定义头重复定义类、宏里杂散 `/`：重写为只提供 iig
+   `*_Methods` / `*_KernelMethods` 宏。
+3. `arm_user_jop_disabled`、`arm64_cpusubtype_uses_ptrauth`、4 个直接调用的
+   `__builtin_ptrauth_*`：在强制兼容头里补 no-op 实现（Qualcomm 平台无硬件 PAC 密钥）。
+4. `task->shared_region_id` 守卫从 `__has_feature(ptrauth_calls)` 改为 `HAS_APPLE_PAC`，
+   并在 `redwood_kernelsupport.c` 补 `shared_region_find_key` /
+   `task_get_vm_shared_region_id_and_jop_pid` / `task_set_shared_region_id`。
+5. `ptrauth_utils_sign_blob_generic` 重复定义：C 侧 no-op 实现加
+   `!defined(HAS_APPLE_PAC)` 守卫，汇编实现保留。
+6. iokit `Tests/TestServices` 与 dada WiFi/BT 后端（`nw_*`、`hakios_bt_*`、
+   `hakios_dada_wifi_init`）不参与首版 bring-up，已从 `files` 和生成 Makefile 摘除。
+7. `plutil` 硬编码 `/usr/bin/plutil`：改走 `host/bin/plutil` 垫片；
+   `check_all_exports` 因 DriverKit 头为本地垫片而跳过（不影响内核链接）。
+
+所有修复文件与补丁已保存到 `E:\AI工作目录\refs\keyfiles\xnu26-build-fixes\`。
+
+### 启动链接入
+
+用 `tools/swap_kernel_payload.py` 把内核换进已验证的 `payload26-tc.bin`，保留原
+ADT、boot-args、TrustCache：
+
+- boot-args：`debug=0x8 serial=3 cpus=8 keepsyms=1 rd=ufsroot0`
+- 新 virt_base：`0xfffffff006000000`
+- 新 entry：`0xfffffff0075434a8`
+- 新 kernel_end：`0xfffffff008724000`
+- phys_base / mem_size 不变：`0x8c0000000` / `0x13ff00000`
+- 11 段（含 89,088 B TrustCache）
+- payload SHA256：`4deda388f2a815bc4992552a7f829623adcd2b2f4df69ced43347194cd773e89`
+
+再用 `tools/loader_repack.py` 复用已验证的 loader skeleton（0x39000）重打 boot img：
+
+- `E:\AI工作目录\ios26-kit\boot\loader-boot-ios26-newkernel.img`
+- 大小：19,943,424 B
+- SHA256：`85569af5ae1c980da882537cdb50a0d0d44572f50d5f6f2dc622a6c684e9506e`
+
+`bootimg_info.py` 解析通过：boot header v4、kernel 19,938,864 B、无 ramdisk、
+arm64 Image、`NOUNDEFS|PIE`。
+
+### 当前状态
+
+手机未连接，尚未实机 boot。下一步：手机进 fastboot 后执行（RAM-only，不写分区）：
+
+```bash
+E:/AI工作目录/ios26-kit/host-tools/fastboot.exe devices -l
+E:/AI工作目录/ios26-kit/host-tools/fastboot.exe boot \
+  E:/AI工作目录/ios26-kit/boot/loader-boot-ios26-newkernel.img
+```
+
+验证目标：屏幕是否越过旧的 `XNU jumping` 黑屏卡点，并收集新的 panic/console 输出。
+rootfs（AEA 卷）仍未接入，WiFi/BT 后端已暂时摘除，因此本轮不预期直接进入 iOS 桌面。
